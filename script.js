@@ -17,9 +17,9 @@ async function loadGoogleMapsAPI() {
         const config = await configResponse.json();
         googleApiKey = config.googleApiKey;
         
-        // Load Google Maps JavaScript API
+        // Load Google Maps JavaScript API with Places library for autocomplete
         const script = document.createElement('script');
-        script.src = `https://maps.googleapis.com/maps/api/js?key=${googleApiKey}&libraries=geometry,drawing`;
+        script.src = `https://maps.googleapis.com/maps/api/js?key=${googleApiKey}&libraries=places,geometry,drawing`;
         script.onload = initializeMap;
         document.head.appendChild(script);
         
@@ -44,6 +44,49 @@ function initializeMap() {
     };
 
     map = new google.maps.Map(document.getElementById('map'), mapOptions);
+
+    // Initialize Places Autocomplete for address input
+    const addressInput = document.getElementById('addressInput');
+    if (addressInput && google.maps.places?.Autocomplete) {
+        const autocomplete = new google.maps.places.Autocomplete(addressInput, {
+            types: ['address'],
+            fields: ['formatted_address', 'geometry', 'name']
+        });
+
+        // When user selects an address from autocomplete
+        autocomplete.addListener('place_changed', function() {
+            const place = autocomplete.getPlace();
+            if (place.geometry && place.geometry.location) {
+                const lat = place.geometry.location.lat();
+                const lng = place.geometry.location.lng();
+
+                // Center map on selected location
+                map.setCenter({ lat, lng });
+                map.setZoom(18);
+
+                // Analyze solar potential
+                analyzeSolarPotential(lat, lng);
+
+                // Remove previous marker
+                if (currentMarker) {
+                    currentMarker.setMap(null);
+                }
+
+                // Add new marker
+                currentMarker = new google.maps.Marker({
+                    position: { lat, lng },
+                    map: map,
+                    title: `Solar analysis for: ${place.formatted_address || place.name}`
+                });
+
+                // Add info window
+                const infoWindow = new google.maps.InfoWindow({
+                    content: document.createTextNode(`Solar analysis for: ${place.formatted_address || place.name}`)
+                });
+                infoWindow.open(map, currentMarker);
+            }
+        });
+    }
 
     // Add click listener for solar analysis
     map.addListener('click', function(event) {
@@ -296,6 +339,14 @@ function displayResults(data) {
 
     const solar = data.solarPotential;
     const roof = data.roofSegmentStats || {};
+    
+    // CRITICAL FIX: Calculate bounds synchronously BEFORE any rendering
+    if (solar.solarPanels && solar.solarPanels.length > 0) {
+        const bounds = calculateRealPanelBounds(solar.solarPanels);
+        if (bounds) {
+            window.buildingBounds = bounds;
+        }
+    }
     
     resultsDiv.innerHTML = `
         <div class="grid grid-cols-2 gap-4">
@@ -553,28 +604,19 @@ async function drawSimplifiedRoofVisualization() {
     console.log('Roof visualization ready');
 }
 
-// Draw real building using satellite imagery and panel bounds
+// Draw real building using satellite imagery (bounds already calculated)
 async function drawRealBuildingWithSatellite(ctx, width, height) {
     const solar = currentSolarData.solarPotential;
     const panels = solar.solarPanels || [];
     const buildingCenter = currentSolarData.center;
+    const bounds = window.buildingBounds; // Use pre-calculated bounds
     
-    if (panels.length === 0 || !buildingCenter) {
+    if (panels.length === 0 || !buildingCenter || !bounds) {
         drawNoDataFallback(ctx, width, height);
         return;
     }
     
-    console.log('Drawing real building with satellite imagery', {
-        panelCount: panels.length,
-        center: buildingCenter
-    });
-    
-    // Calculate bounds from all panels
-    const bounds = calculatePanelBounds(panels);
-    console.log('Panel bounds:', bounds);
-    
-    // Store bounds globally for panel coordinate conversion
-    window.buildingBounds = bounds;
+    // Store canvas dimensions for coordinate conversion
     window.canvasDimensions = { width, height };
     
     // Try to load Google Static Maps API satellite image
@@ -593,15 +635,18 @@ async function drawRealBuildingWithSatellite(ctx, width, height) {
     drawSatelliteStyleBackground(ctx, width, height, bounds);
 }
 
-// Calculate bounds from all solar panels
-function calculatePanelBounds(panels) {
+// Calculate bounds from actual panel coordinates (not fake building estimation)
+function calculateRealPanelBounds(panels) {
     if (panels.length === 0) return null;
+    
+    console.log('Calculating real panel bounds from', panels.length, 'panels');
     
     let minLat = panels[0].center.latitude;
     let maxLat = panels[0].center.latitude;
     let minLng = panels[0].center.longitude;
     let maxLng = panels[0].center.longitude;
     
+    // Get actual min/max from real panel positions
     for (const panel of panels) {
         const lat = panel.center.latitude;
         const lng = panel.center.longitude;
@@ -612,18 +657,13 @@ function calculatePanelBounds(panels) {
         if (lng > maxLng) maxLng = lng;
     }
     
-    // Add generous padding to prevent overlapping
+    // Add only 2% padding for ultra-tight zoom (was 10%)
     const latDiff = maxLat - minLat;
     const lngDiff = maxLng - minLng;
+    const latPadding = Math.max(latDiff * 0.02, 0.00001); // Ultra-tight: only 2% padding
+    const lngPadding = Math.max(lngDiff * 0.02, 0.00001);
     
-    // Use minimum padding to ensure good visualization
-    const minLatPadding = Math.max(latDiff * 0.5, 0.0001); // At least 50% padding or 0.0001 degrees
-    const minLngPadding = Math.max(lngDiff * 0.5, 0.0001);
-    
-    const latPadding = minLatPadding;
-    const lngPadding = minLngPadding;
-    
-    return {
+    const bounds = {
         minLat: minLat - latPadding,
         maxLat: maxLat + latPadding,
         minLng: minLng - lngPadding,
@@ -631,15 +671,22 @@ function calculatePanelBounds(panels) {
         centerLat: (minLat + maxLat) / 2,
         centerLng: (minLng + maxLng) / 2
     };
+    
+    return bounds;
 }
 
-// Load Google Static Maps satellite image
+// Load Google Static Maps satellite image (centered on panel area, not building center)
 async function loadGoogleSatelliteImage(center, bounds, width, height) {
     if (!googleApiKey) return null;
     
     const zoom = calculateOptimalZoom(bounds, width, height);
+    
+    // CRITICAL FIX: Use panel bounds center, not building center for alignment
+    const panelCenterLat = bounds.centerLat;
+    const panelCenterLng = bounds.centerLng;
+    
     const staticMapUrl = `https://maps.googleapis.com/maps/api/staticmap?` +
-        `center=${center.latitude},${center.longitude}` +
+        `center=${panelCenterLat},${panelCenterLng}` +  // Use panel center, not building center
         `&zoom=${zoom}` +
         `&size=${width}x${height}` +
         `&maptype=satellite` +
@@ -655,16 +702,23 @@ async function loadGoogleSatelliteImage(center, bounds, width, height) {
     });
 }
 
-// Calculate optimal zoom level for the bounds
+// Calculate optimal zoom level for building visualization
 function calculateOptimalZoom(bounds, width, height) {
     const latDiff = bounds.maxLat - bounds.minLat;
     const lngDiff = bounds.maxLng - bounds.minLng;
     
-    // Rough zoom calculation
-    const latZoom = Math.floor(Math.log2(360 / latDiff)) - 1;
-    const lngZoom = Math.floor(Math.log2(360 / lngDiff)) - 1;
+    console.log('Zoom calculation:', { latDiff, lngDiff });
     
-    return Math.max(15, Math.min(21, Math.min(latZoom, lngZoom)));
+    // More precise zoom calculation for building-scale visualization
+    // Google Maps zoom levels: each level doubles the scale
+    const latZoom = Math.floor(Math.log2(180 / latDiff));
+    const lngZoom = Math.floor(Math.log2(360 / lngDiff));
+    
+    // For ultra-tight building visualization, force maximum zoom (20-21)
+    const calculatedZoom = Math.min(latZoom, lngZoom);
+    const finalZoom = Math.max(20, Math.min(21, calculatedZoom)); // Was 18-21, now 20-21 for tighter view
+    
+    return finalZoom;
 }
 
 // Fallback satellite-style background
@@ -979,7 +1033,10 @@ function drawRealPanelsAtCoordinates(panels, ctx, canvasWidth, canvasHeight) {
 
 // Convert latitude/longitude to canvas x/y coordinates
 function latLngToCanvasCoords(lat, lng, bounds, canvasWidth, canvasHeight) {
-    if (!bounds) return null;
+    if (!bounds) {
+        console.warn('No bounds available for coordinate conversion');
+        return null;
+    }
     
     // Convert lat/lng to normalized coordinates (0-1)
     const normalizedX = (lng - bounds.minLng) / (bounds.maxLng - bounds.minLng);
